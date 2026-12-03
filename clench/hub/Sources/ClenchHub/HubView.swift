@@ -12,6 +12,12 @@ struct HubView: View {
                     BandCard(title: "Left band", info: model.left)
                     BandCard(title: "Right band", info: model.right)
                 }
+                DisclosureGroup("Live signal") {
+                    VStack {
+                        SignalChartView(title: "Left", buffer: model.leftSignal)
+                        SignalChartView(title: "Right", buffer: model.rightSignal)
+                    }
+                }
                 if let p = model.proposal { ConfirmCard(text: p) }
                 replyCard
                 activityCard

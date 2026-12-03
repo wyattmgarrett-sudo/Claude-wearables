@@ -6,6 +6,7 @@ A SwiftUI window on top of `../core` (ClenchCore). Shows:
 - **confirm before send**: when Claude proposes something that sends or buys, an orange card appears; nothing goes
   until a second go-ahead (clench or the Confirm button) within 10 s. Cancel = the cancel-all clench
 - Claude's last reply and the 12 most recent events
+- a collapsible live signal chart (ClenchCore `SignalChartView`); fake data while "pretend bands" is on. Real BLE calls `receive(signal:side:)`
 - "Try it without hardware": fake bands and clenches, a button that makes Claude propose a text, optional API key
 
 Run (needs Xcode on the Mac): `cd clench/hub && swift run ClenchHub`

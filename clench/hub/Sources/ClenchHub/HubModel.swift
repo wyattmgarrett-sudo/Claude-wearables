@@ -37,7 +37,12 @@ final class HubModel: ObservableObject {
     @Published var apiKey = ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"] ?? ""
     @Published var demoBands = false { didSet { setDemoBands(demoBands) } }
 
+    @Published var leftSignal = SignalBuffer()
+    @Published var rightSignal = SignalBuffer()
+
     private var fusion = GestureFusion()
+    private var demoSeq: UInt16 = 0
+    private var demoBurstUntil: TimeInterval = 0
     private var machine = CommandStateMachine()
     private let speaker = Speaker()
     private var confirmDeadline: TimeInterval?
@@ -58,6 +63,7 @@ final class HubModel: ObservableObject {
                 try? await Task.sleep(nanoseconds: 50_000_000)
                 guard let self else { return }
                 self.handle(self.fusion.poll(at: self.now()))
+                if self.demoBands { self.feedDemoSignal() }
                 n += 1
                 if n % 20 == 0 { self.oneSecondTick() }
             }
@@ -94,6 +100,24 @@ final class HubModel: ObservableObject {
         else { info.lastEvent = right.lastEvent; right = info }
     }
 
+    func receive(signal: SignalPacket, side: Side) {
+        if side == .left { leftSignal.append(signal) } else { rightSignal.append(signal) }
+    }
+
+    /// 25 fake samples per 50 ms (500 Hz). A burst of bigger swings follows any fake clench.
+    private func feedDemoSignal() {
+        demoSeq &+= 1
+        let burst = now() < demoBurstUntil
+        let amp = burst ? 600.0 : 40.0
+        let samples = (0..<25).map { _ in UInt16(2048 + Double.random(in: -amp...amp)) }
+        var raw = [UInt8(demoSeq & 0xFF), UInt8(demoSeq >> 8), 25, burst ? 1 : 0]
+        for v in samples { raw += [UInt8(v & 0xFF), UInt8(v >> 8)] }
+        if let p = SignalPacket(data: Data(raw)) {
+            receive(signal: p, side: .left)
+            receive(signal: p, side: .right)
+        }
+    }
+
     func bandDisconnected(_ side: Side) {
         if side == .left { left.connection = .disconnected } else { right.connection = .disconnected }
         add(.system, "\(side == .left ? "Left" : "Right") band disconnected")
@@ -123,6 +147,7 @@ final class HubModel: ObservableObject {
     // MARK: Demo helpers (no hardware needed)
 
     func simulate(_ hand: Hand, _ count: Int) {
+        demoBurstUntil = now() + 0.5
         switch hand {
         case .left: receive(event: BandEvent(side: .left, count: count, ageMs: 700))
         case .right: receive(event: BandEvent(side: .right, count: count, ageMs: 700))
