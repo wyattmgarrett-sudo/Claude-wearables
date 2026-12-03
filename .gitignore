@@ -1,0 +1,4 @@
+neckband/firmware/.pio/
+neckband/ios/*.xcodeproj/
+neckband/ios/NeckbandAssistant/Info.plist
+.DS_Store
