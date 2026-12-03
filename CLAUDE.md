@@ -21,8 +21,13 @@ If you change the protocol, update all three places: `docs/BLE_PROTOCOL.md`, `fi
 | `neckband/cad/` | Parametric OpenSCAD + exported STLs. Dimensions marked MEASURE are datasheet estimates and need caliper checks once the parts arrive. |
 | Hardware | Parts being ordered (see `neckband/docs/SHOPPING_LIST.md`). Bambu Lab P2S + AMS printer arriving this month. |
 
-## Immediate next task: build and install the iPhone app
-The owner has an iPhone 17 and a MacBook Air. Steps:
+## Ground rules for any session in this repo
+- **Don't start building, installing, flashing, printing or running anything on your own.** Wait until the owner explicitly asks for a specific step.
+- **Don't commit or push to git unless the owner explicitly says to.** The owner plans when code gets pushed.
+- This project may be combined with context from other chats into a larger project. Ask before assuming scope.
+
+## Planned next step (reference only: wait for the owner's go-ahead): build and install the iPhone app
+The owner has an iPhone 17 and a MacBook Air. When asked, the steps are:
 1. Check that Xcode is installed (`xcode-select -p`, `xcodebuild -version`). If it isn't, ask the owner to install it from the App Store. Don't try to script that install.
 2. `brew install xcodegen` (install Homebrew first if it's missing, after asking), then `cd neckband/ios && xcodegen`.
 3. Signing needs the owner's Apple ID added in Xcode → Settings → Accounts. The bundle ID prefix in `project.yml` is the placeholder `com.yourname.neckband`; change it to something unique. Get the Team ID from the owner or from Xcode, set `DEVELOPMENT_TEAM`, and build with `-allowProvisioningUpdates`.
