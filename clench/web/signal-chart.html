@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Clench band live signal</title>
+<!--
+  Live signal chart for the clench bands. One file, no install, no Apple account.
+  Open it in Chrome on the MacBook (Web Bluetooth works in Chrome, not in Safari).
+  Because Chrome blocks Bluetooth on file:// pages in some setups, the safest way to open it is:
+      cd clench/web && python3 -m http.server 8000      then visit  http://localhost:8000/signal-chart.html
+  "Demo (no hardware)" draws a fake signal so you can see the page working before parts arrive.
+  Protocol: ../docs/BAND_PROTOCOL.md (keep the UUIDs and byte layouts in sync).
+-->
+<style>
+ :root{--bg:#f5f6f8;--card:#fff;--ink:#1c2128;--mute:#5b6573;--line:#d8dde4;--raw:#8b95a3;--env:#2f6fdb;--on:#c43b3b;--off:#d98a1f;--ok:#2a9d60}
+ *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.4 system-ui,Segoe UI,Helvetica,Arial,sans-serif}
+ header{padding:14px 20px;background:#fff;border-bottom:1px solid var(--line);display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+ h1{font-size:18px;margin:0 12px 0 0}
+ button{font:inherit;padding:6px 12px;border:1px solid #b8c0cc;background:#fff;border-radius:8px;cursor:pointer}
+ button:hover{background:#eef2f8}button.primary{background:#2f6fdb;color:#fff;border-color:#2f6fdb}button.on{background:#e6f4ec;border-color:var(--ok)}
+ main{padding:16px 20px;display:grid;gap:16px;max-width:1100px}
+ .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
+ .card h2{font-size:16px;margin:0 0 6px;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+ .pill{font-size:12px;border-radius:20px;padding:1px 9px;background:#eef2f8;color:#34506f}
+ canvas{width:100%;height:240px;display:block;border:1px solid var(--line);border-radius:8px;background:#fcfcfd}
+ .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;align-items:center}
+ .log{font:13px ui-monospace,Menlo,monospace;color:var(--mute);max-height:110px;overflow:auto;margin-top:8px;white-space:pre}
+ label{font-size:13px;color:var(--mute)}input[type=number]{width:70px;padding:4px 6px;border:1px solid #b8c0cc;border-radius:6px}
+ .note{color:var(--mute);font-size:13px}
+</style></head><body>
+<header><h1>Clench band live signal</h1>
+ <button class="primary" id="connect">Connect a band</button>
+ <button id="demo">Demo (no hardware)</button>
+ <span class="note" id="support"></span></header>
+<main id="main"><div class="card note">Press <b>Connect a band</b> and pick Clench-L or Clench-R (connect each band in turn), or try <b>Demo</b>.
+ Grey line = raw signal around its resting level. Blue = smoothed envelope. Red / orange dashed = the band's "clench starts" / "clench ends" thresholds. Green ticks = a group of clenches the band reported.</div></main>
+<script>
+'use strict';
+const U = {service:'6e7b1001-4a2c-4d1e-9c3b-2f1a5d8e7c10', event:'6e7b1002-4a2c-4d1e-9c3b-2f1a5d8e7c10',
+  signal:'6e7b1003-4a2c-4d1e-9c3b-2f1a5d8e7c10', control:'6e7b1004-4a2c-4d1e-9c3b-2f1a5d8e7c10', status:'6e7b1005-4a2c-4d1e-9c3b-2f1a5d8e7c10'};
+const FS = 500, WINDOW_S = 5, N = FS * WINDOW_S;
+const SIDE = ['Left','Right'];
+
+// ---- pure parsing (also used by the test) ----
+function parseEvent(dv){ if(dv.byteLength<8) return null; const count=dv.getUint8(3); if(count<1||count>3) return null;
+  return {side:dv.getUint8(1), seq:dv.getUint8(2), count, ageMs:dv.getUint16(4,true), peak:dv.getUint16(6,true)}; }
+function parseSignal(dv){ if(dv.byteLength<4) return null; const n=dv.getUint8(2); if(dv.byteLength<4+2*n) return null;
+  const s=[]; for(let i=0;i<n;i++) s.push(dv.getUint16(4+2*i,true));
+  return {seq:dv.getUint16(0,true), inside:(dv.getUint8(3)&1)!==0, samples:s}; }
+function parseStatus(dv){ if(dv.byteLength<9) return null; const f=dv.getUint8(2);
+  return {side:dv.getUint8(1), streaming:!!(f&1), calibrated:!!(f&2), sensorOk:!!(f&4), calibrating:!!(f&8),
+          battery:dv.getUint8(3)===0xFF?null:dv.getUint8(3), fw:dv.getUint8(4), onThr:dv.getUint16(5,true), rest:dv.getUint16(7,true)}; }
+const ctl = {stream:on=>[1,on?1:0], calRest:()=>[2], calLight:()=>[3], calClear:()=>[4], buzz:p=>[5,p], ping:()=>[7],
+  timing:(g,m)=>[8,g&255,g>>8,m&255,m>>8]};
+
+// ---- one channel per band ----
+class Channel {
+  constructor(side, name){
+    this.side=side; this.name=name; this.raw=new Float32Array(N); this.env=new Float32Array(N); this.head=0; this.count=0;
+    this.dc=null; this.envV=0; this.aDc=1-Math.exp(-1000/(1000*FS)); this.aEnv=1-Math.exp(-1000/(60*FS));
+    this.status=null; this.events=[]; this.lastSeq=null; this.drops=0; this.log=[]; this.packets=0;
+    this.rec=null; this.t0=performance.now(); this.insideNow=false; this.write=null;
+    this.card=this.build();
+  }
+  push(adc){
+    if(this.dc===null) this.dc=adc; this.dc+=this.aDc*(adc-this.dc);
+    this.envV+=this.aEnv*(Math.abs(adc-this.dc)-this.envV);
+    this.raw[this.head]=adc-this.dc; this.env[this.head]=this.envV; this.head=(this.head+1)%N; this.count++;
+    if(this.rec) this.rec.push(adc);
+  }
+  onSignal(p){ if(!p) return; this.packets++;
+    if(this.lastSeq!==null){ const gap=(p.seq-this.lastSeq-1)&0xFFFF; if(gap) this.drops+=gap; } this.lastSeq=p.seq;
+    this.insideNow=p.inside; p.samples.forEach(s=>this.push(s)); }
+  onEvent(e){ if(!e) return; const now=performance.now()/1000; this.events.push({rxS:now, ageS:e.ageMs/1000, count:e.count, peak:e.peak});
+    this.addLog(`clench x${e.count}  (first clench ${(e.ageMs/1000).toFixed(2)} s before this, peak ${e.peak})`); }
+  onStatus(s){ if(!s) return; this.status=s; this.updateInfo(); }
+  addLog(t){ this.log.push(new Date().toLocaleTimeString()+'  '+t); if(this.log.length>40) this.log.shift(); this.logEl.textContent=this.log.slice(-6).join('\n'); }
+  async send(bytes){ if(!this.write){ this.addLog('not connected'); return; } try{ await this.write(new Uint8Array(bytes)); }catch(e){ this.addLog('write failed: '+e.message); } }
+  build(){
+    const c=document.createElement('div'); c.className='card';
+    c.innerHTML=`<h2><span>${this.name}</span><span class="pill info"></span></h2><canvas width="1600" height="480"></canvas>
+     <div class="row"><button data-a="stream">Stream signal</button><button data-a="rest">Calibrate rest (3 s)</button><button data-a="light">Calibrate light clench (3 s)</button>
+       <button data-a="clear">Clear calibration</button><button data-a="ping">Ping</button>
+       <span class="note">Buzz:</span><button data-b="0">tick</button><button data-b="1">on</button><button data-b="2">off</button><button data-b="3">paused</button><button data-b="4">error</button></div>
+     <div class="row"><label>group wait ms <input type="number" class="g" value="450"></label><label>min width ms <input type="number" class="m" value="80"></label><button data-a="timing">Apply timing</button>
+       <button data-a="rec">Record</button><button data-a="csv" disabled>Save CSV</button><span class="note rtxt"></span></div>
+     <div class="log"></div>`;
+    this.canvas=c.querySelector('canvas'); this.ctx=this.canvas.getContext('2d'); this.logEl=c.querySelector('.log'); this.infoEl=c.querySelector('.info');
+    this.rtxt=c.querySelector('.rtxt');
+    c.addEventListener('click',async ev=>{ const b=ev.target.closest('button'); if(!b) return;
+      if(b.dataset.b!==undefined) return this.send(ctl.buzz(+b.dataset.b));
+      switch(b.dataset.a){
+        case 'stream': this.streaming=!this.streaming; b.classList.toggle('on',this.streaming); b.textContent=this.streaming?'Streaming (click to stop)':'Stream signal'; return this.send(ctl.stream(this.streaming));
+        case 'rest': this.addLog('Calibrating rest: keep the arm relaxed for 3 s'); return this.send(ctl.calRest());
+        case 'light': this.addLog('Calibrating light clench: clench lightly 3 times over 3 s (wait 3.5 s after the rest step first)'); return this.send(ctl.calLight());
+        case 'clear': return this.send(ctl.calClear());
+        case 'ping': return this.send(ctl.ping());
+        case 'timing': return this.send(ctl.timing(+c.querySelector('.g').value, +c.querySelector('.m').value));
+        case 'rec': if(this.rec){ b.textContent='Record'; b.classList.remove('on'); c.querySelector('[data-a=csv]').disabled=false; this.rtxt.textContent=this.rec.length+' samples recorded'; this.recDone=this.rec; this.rec=null; }
+                    else { this.rec=[]; b.textContent='Stop recording'; b.classList.add('on'); this.rtxt.textContent=''; } return;
+        case 'csv': { const rows=['index,adc'].concat(this.recDone.map((v,i)=>i+','+v)).join('\n');
+                      const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([rows],{type:'text/csv'})); a.download=`clench-${this.name}-${Date.now()}.csv`; a.click(); return; }
+      } });
+    document.getElementById('main').appendChild(c); this.updateInfo(); return c;
+  }
+  updateInfo(){ const s=this.status; const bits=[];
+    if(s){ bits.push(s.calibrated?'calibrated':'auto thresholds'); if(s.calibrating) bits.push('calibrating...'); bits.push(s.sensorOk?'sensor ok':'sensor?'); bits.push(`on ${s.onThr} / rest ${s.rest}`); bits.push('fw '+s.fw); if(s.battery!==null) bits.push(s.battery+'%'); }
+    else bits.push('no status yet');
+    bits.push(`packets ${this.packets}, dropped ${this.drops}`); this.infoEl.textContent=bits.join(' | '); }
+  draw(){
+    const cv=this.canvas, g=this.ctx, W=cv.width, H=cv.height; g.clearRect(0,0,W,H);
+    const topH=H*0.46, gap=H*0.06, botY=topH+gap, botH=H-botY-24;
+    // gridlines every second
+    g.strokeStyle='#e3e7ed'; g.lineWidth=1; g.fillStyle='#8a94a3'; g.font='20px system-ui';
+    for(let s=0;s<=WINDOW_S;s++){ const x=W-(s/WINDOW_S)*W; g.beginPath(); g.moveTo(x,0); g.lineTo(x,H-24); g.stroke(); if(s>0) g.fillText('-'+s+'s', x+4, H-6); }
+    // unwrap ring buffer oldest->newest
+    const have=Math.min(this.count,N), start=(this.head-have+N)%N;
+    const rawAt=i=>this.raw[(start+i)%N], envAt=i=>this.env[(start+i)%N];
+    let peak=60; for(let i=0;i<have;i++){ const a=Math.abs(rawAt(i)); if(a>peak) peak=a; } peak=Math.min(Math.max(peak,60),2100);
+    const xAt=i=>W-((have-1-i)/N)*W;
+    g.lineWidth=1.5; g.strokeStyle='#8b95a3'; g.beginPath();
+    for(let i=0;i<have;i++){ const x=xAt(i), y=topH/2-(rawAt(i)/peak)*(topH/2-6); i?g.lineTo(x,y):g.moveTo(x,y); } g.stroke();
+    g.fillStyle='#5b6573'; g.fillText('raw (centered), +/-'+Math.round(peak), 8, 22);
+    // envelope + thresholds
+    let emax=40; for(let i=0;i<have;i++){ const e=envAt(i); if(e>emax) emax=e; }
+    const s=this.status; if(s&&s.onThr>emax) emax=s.onThr*1.4; emax=Math.max(emax,40);
+    const yE=v=>botY+botH-(v/emax)*botH;
+    g.strokeStyle='#2f6fdb'; g.lineWidth=2.2; g.beginPath(); for(let i=0;i<have;i++){ const x=xAt(i), y=yE(envAt(i)); i?g.lineTo(x,y):g.moveTo(x,y); } g.stroke();
+    if(s&&s.onThr>0){ g.setLineDash([10,8]); g.lineWidth=1.8; g.strokeStyle='#c43b3b'; g.beginPath(); g.moveTo(0,yE(s.onThr)); g.lineTo(W,yE(s.onThr)); g.stroke();
+      g.strokeStyle='#d98a1f'; const off=s.onThr*0.55; g.beginPath(); g.moveTo(0,yE(off)); g.lineTo(W,yE(off)); g.stroke(); g.setLineDash([]); }
+    g.fillStyle='#5b6573'; g.fillText('envelope, up to '+Math.round(emax), 8, botY+22);
+    // events
+    const nowS=performance.now()/1000;
+    this.events=this.events.filter(e=>nowS-e.rxS<WINDOW_S+2);
+    for(const e of this.events){ const xr=W-((nowS-e.rxS)/WINDOW_S)*W, xo=W-((nowS-e.rxS+e.ageS)/WINDOW_S)*W;
+      g.strokeStyle='#2a9d60'; g.lineWidth=3; g.beginPath(); g.moveTo(xo,H-22); g.lineTo(xr,H-22); g.stroke();
+      g.beginPath(); g.moveTo(xr,0); g.lineTo(xr,H-22); g.stroke(); g.fillStyle='#2a9d60'; g.font='bold 26px system-ui'; g.fillText('x'+e.count, xr-34, 56); g.font='20px system-ui'; }
+    if(this.insideNow){ g.fillStyle='#2a9d60'; g.beginPath(); g.arc(W-18,18,9,0,7); g.fill(); }
+    if(!have){ g.fillStyle='#8a94a3'; g.font='26px system-ui'; g.fillText('waiting for signal... press "Stream signal"', W/2-250, H/2); g.font='20px system-ui'; }
+  }
+}
+
+const channels=[]; let demoTimer=null;
+function frame(){ channels.forEach(c=>c.draw()); requestAnimationFrame(frame); } requestAnimationFrame(frame);
+setInterval(()=>channels.forEach(c=>c.updateInfo()),1000);
+
+// ---- real Bluetooth ----
+const supported='bluetooth' in navigator;
+document.getElementById('support').textContent=supported?'':'This browser has no Web Bluetooth. Use Chrome on the Mac.';
+document.getElementById('connect').onclick=async()=>{
+  try{
+    const dev=await navigator.bluetooth.requestDevice({filters:[{services:[U.service]}]});
+    const server=await dev.gatt.connect(); const svc=await server.getPrimaryService(U.service);
+    const [evC,sigC,ctlC,stC]=await Promise.all([U.event,U.signal,U.control,U.status].map(u=>svc.getCharacteristic(u)));
+    let st=null; try{ st=parseStatus(await stC.readValue()); }catch(e){}
+    const side=st?st.side:(/-R/.test(dev.name||'')?1:0);
+    const ch=new Channel(side, (SIDE[side]||'?')+' band ('+(dev.name||'band')+')'); channels.push(ch); ch.onStatus(st);
+    ch.write=v=>ctlC.writeValueWithoutResponse?ctlC.writeValueWithoutResponse(v):ctlC.writeValue(v);
+    evC.addEventListener('characteristicvaluechanged',e=>ch.onEvent(parseEvent(e.target.value)));
+    sigC.addEventListener('characteristicvaluechanged',e=>ch.onSignal(parseSignal(e.target.value)));
+    stC.addEventListener('characteristicvaluechanged',e=>ch.onStatus(parseStatus(e.target.value)));
+    await evC.startNotifications(); await sigC.startNotifications(); await stC.startNotifications();
+    dev.addEventListener('gattserverdisconnected',()=>ch.addLog('disconnected'));
+    ch.addLog('connected. Press "Stream signal" to see the live trace.');
+  }catch(e){ console.warn(e); alert('Could not connect: '+e.message); }
+};
+
+// ---- demo: fake band that behaves like the firmware ----
+document.getElementById('demo').onclick=()=>{
+  if(demoTimer) return; const ch=new Channel(0,'Left band (DEMO, fake signal)'); channels.push(ch);
+  ch.onStatus({side:0,streaming:true,calibrated:false,sensorOk:true,calibrating:false,battery:null,fw:1,onThr:30,rest:4});
+  ch.write=async b=>ch.addLog('demo: would send '+Array.from(b).join(' ')); let t=0, seq=0, burstUntil=-1, nextBurst=1.5, bursts=0;
+  const gauss=()=>(Math.random()+Math.random()+Math.random()+Math.random()-2)*1.7;
+  demoTimer=setInterval(()=>{ const pk=[]; for(let i=0;i<20;i++){ t+=1/FS; if(t>=nextBurst){ burstUntil=t+0.22; nextBurst=burstUntil+0.2+ (bursts%2===0?0:3.0); bursts++; if(bursts%2===0){ setTimeout(()=>ch.onEvent({side:0,seq:0,count:2,ageMs:1150,peak:140}),450); } }
+      const amp=t<burstUntil?150*Math.min(1,(burstUntil-t)/0.04)*Math.min(1,(t-(burstUntil-0.22))/0.02+0.01):0; pk.push(Math.max(0,Math.min(4095,Math.round(2048+gauss()*(4+amp))))); }
+    ch.onSignal({seq:seq++&0xFFFF,inside:t<burstUntil,samples:pk}); },40);
+};
+window.__chart={channels,parseEvent,parseSignal,parseStatus,U,ctl};
+</script></body></html>

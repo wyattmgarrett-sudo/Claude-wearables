@@ -112,3 +112,22 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(p?.samples, [2048, 2049])
     }
 }
+
+final class SignalBufferTests: XCTestCase {
+    func testKeepsOnlyTheWindowAndCountsDroppedPackets() {
+        var b = SignalBuffer(sampleRate: 500, seconds: 1)   // 500 samples
+        func packet(_ seq: UInt16, _ v: UInt16) -> SignalPacket {
+            var d = Data([UInt8(seq & 0xFF), UInt8(seq >> 8), 20, 0])
+            for _ in 0..<20 { d.append(contentsOf: [UInt8(v & 0xFF), UInt8(v >> 8)]) }
+            return SignalPacket(data: d)!
+        }
+        for s in 0..<40 { b.append(packet(UInt16(s), 2048)) }   // 800 samples pushed
+        b.append(packet(42, 2048))                               // sequence 41 never arrived
+        XCTAssertEqual(b.raw.count, 500)
+        XCTAssertEqual(b.envelope.count, 500)
+        XCTAssertEqual(b.droppedPackets, 1)
+        XCTAssertEqual(b.packets, 41)
+        XCTAssertEqual(b.time(ofIndex: 499), 0, accuracy: 1e-9)
+        XCTAssertLessThan(abs(b.raw.last!), 1)                  // flat signal centres on zero
+    }
+}

@@ -2,3 +2,9 @@ neckband/firmware/.pio/
 neckband/ios/*.xcodeproj/
 neckband/ios/NeckbandAssistant/Info.plist
 .DS_Store
+
+# clench
+__pycache__/
+clench/cad/stl/scene_*.stl
+clench/designs/render/stl
+clench/designs/render/three
