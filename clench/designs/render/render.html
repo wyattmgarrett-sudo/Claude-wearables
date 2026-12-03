@@ -1,0 +1,43 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>html,body{margin:0;background:#eef0f3}canvas{display:block}</style>
+<script type="importmap">{"imports":{"three":"/three/build/three.module.js","three/addons/":"/three/examples/jsm/"}}</script>
+</head><body>
+<script type="module">
+import * as THREE from 'three';
+import {STLLoader} from 'three/addons/loaders/STLLoader.js';
+import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
+
+const name = new URLSearchParams(location.search).get('scene');
+const cfg = await (await fetch(`/scenes/${name}.json`)).json();
+const W = cfg.width || 1600, H = cfg.height || 1000;
+const renderer = new THREE.WebGLRenderer({antialias:true, preserveDrawingBuffer:true});
+renderer.setSize(W, H); renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.05;
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(cfg.background || '#eef0f3');
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+
+const world = new THREE.Group(); world.rotation.x = -Math.PI/2; scene.add(world);   // STL z-up -> three y-up
+const loader = new STLLoader();
+for (const p of cfg.parts) {
+  const geo = await loader.loadAsync(`/stl/${p.file}.stl`);
+  geo.computeVertexNormals();
+  const mat = new THREE.MeshStandardMaterial({color:p.color, roughness:p.roughness ?? 0.55, metalness:p.metalness ?? 0.05,
+     transparent: p.opacity !== undefined, opacity: p.opacity ?? 1});
+  const m = new THREE.Mesh(geo, mat); m.castShadow = true; m.receiveShadow = true;
+  const o = p.pos || [0,0,0]; m.position.set(o[0], o[1], o[2]);
+  world.add(m);
+}
+// soft ground shadow
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(2000,2000), new THREE.ShadowMaterial({opacity:0.22}));
+ground.rotation.x = -Math.PI/2; ground.position.y = cfg.groundY ?? -60; ground.receiveShadow = true; scene.add(ground);
+const key = new THREE.DirectionalLight(0xffffff, 2.2); key.position.set(...(cfg.light || [180,300,160])); key.castShadow = true;
+key.shadow.mapSize.set(2048,2048); const sc = key.shadow.camera; sc.left=-300; sc.right=300; sc.top=300; sc.bottom=-300; sc.far=1200; key.shadow.bias=-0.0004;
+scene.add(key);
+const cam = new THREE.PerspectiveCamera(cfg.fov || 28, W/H, 1, 4000);
+cam.position.set(...cfg.camera); cam.lookAt(new THREE.Vector3(...cfg.target)); scene.add(cam);
+renderer.render(scene, cam);
+window.__ready = true;
+</script></body></html>
